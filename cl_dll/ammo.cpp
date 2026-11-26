@@ -1,0 +1,1086 @@
+/***
+*
+*	Copyright (c) 1996-2002, Valve LLC. All rights reserved.
+*	
+*	This product contains software technology licensed from Id 
+*	Software, Inc. ("Id Technology").  Id Technology (c) 1996 Id Software, Inc. 
+*	All Rights Reserved.
+*
+*   Use, distribution, and modification of this source code and/or resulting
+*   object code is restricted to non-commercial enhancements to products from
+*   Valve LLC.  All other use, distribution, or modification is prohibited
+*   without written permission from Valve LLC.
+*
+****/
+//
+// Ammo.cpp
+//
+// implementation of CHudAmmo class
+//
+
+#include "hud.h"
+#include "cl_util.h"
+#include "parsemsg.h"
+#include "pm_shared.h"
+
+#include <string.h>
+#include <stdio.h>
+
+#include "ammohistory.h"
+
+WEAPON *gpActiveSel;	// NULL means off, 1 means just the menu bar, otherwise
+						// this points to the active weapon menu item
+WEAPON *gpLastSel;		// Last weapon menu selection 
+
+int g_iLastRequestedSlot = 0; // last slot requested via number keys / slot commands
+
+bool g_bWeaponMenuClosing = false;
+float g_flWeaponMenuCloseStart = 0.0f;
+
+WeaponsResource gWR;
+
+int g_weaponselect = 0;
+
+void WeaponsResource::LoadAllWeaponSprites( void )
+{
+	for( int i = 0; i < MAX_WEAPONS; i++ )
+	{
+		if( rgWeapons[i].iId )
+			LoadWeaponSprites( &rgWeapons[i] );
+	}
+}
+
+int WeaponsResource::CountAmmo( int iId ) 
+{ 
+	if( iId < 0 )
+		return 0;
+
+	return riAmmo[iId];
+}
+
+int WeaponsResource::HasAmmo( WEAPON *p )
+{
+	if( !p )
+		return FALSE;
+
+	// weapons with no max ammo can always be selected
+	if( p->iMax1 == -1 )
+		return TRUE;
+
+	return ( p->iAmmoType == -1 ) || p->iClip > 0 || CountAmmo( p->iAmmoType ) 
+		|| CountAmmo( p->iAmmo2Type ) || ( p->iFlags & WEAPON_FLAGS_SELECTONEMPTY );
+}
+
+void WeaponsResource::LoadWeaponSprites( WEAPON *pWeapon )
+{
+	if( !pWeapon )
+		return;
+
+	// Clear all HUD sprite handles/rects for this weapon.
+	memset( &pWeapon->rcActive, 0, sizeof( wrect_t ) );
+	memset( &pWeapon->rcInactive, 0, sizeof( wrect_t ) );
+	memset( &pWeapon->rcAmmo, 0, sizeof( wrect_t ) );
+	memset( &pWeapon->rcAmmo2, 0, sizeof( wrect_t ) );
+	pWeapon->hInactive = 0;
+	pWeapon->hActive = 0;
+	pWeapon->hAmmo = 0;
+	pWeapon->hAmmo2 = 0;
+	pWeapon->hCrosshair = 0;
+	pWeapon->hAutoaim = 0;
+	pWeapon->hZoomedCrosshair = 0;
+	pWeapon->hZoomedAutoaim = 0;
+	// Intentionally do not look for sprites/<weapon>.txt anymore.
+}
+
+// Returns the first weapon for a given slot.
+WEAPON *WeaponsResource::GetFirstPos( int iSlot )
+{
+	WEAPON *pret = NULL;
+
+	for( int i = 0; i < MAX_WEAPON_POSITIONS; i++ )
+	{
+		if ( rgSlots[iSlot][i] && HasAmmo( rgSlots[iSlot][i] ) )
+		{
+			pret = rgSlots[iSlot][i];
+			break;
+		}
+	}
+
+	return pret;
+}
+
+WEAPON* WeaponsResource::GetNextActivePos( int iSlot, int iSlotPos )
+{
+	if ( iSlotPos >= MAX_WEAPON_POSITIONS || iSlot >= MAX_WEAPON_SLOTS )
+		return NULL;
+
+	WEAPON *p = gWR.rgSlots[iSlot][iSlotPos + 1];
+	
+	if ( !p || !gWR.HasAmmo( p ) )
+		return GetNextActivePos( iSlot, iSlotPos + 1 );
+
+	return p;
+}
+
+int giBucketHeight, giBucketWidth, giABHeight, giABWidth; // Ammo Bar width and height
+
+HSPRITE ghsprBuckets;					// Sprite for top row of weapons menu
+
+DECLARE_MESSAGE( m_Ammo, CurWeapon )	// Current weapon and clip
+DECLARE_MESSAGE( m_Ammo, WeaponList )	// new weapon type
+DECLARE_MESSAGE( m_Ammo, AmmoX )		// update known ammo type's count
+DECLARE_MESSAGE( m_Ammo, AmmoPickup )	// flashes an ammo pickup record
+DECLARE_MESSAGE( m_Ammo, WeapPickup )    // flashes a weapon pickup record
+DECLARE_MESSAGE( m_Ammo, HideWeapon )	// hides the weapon, ammo, and crosshair displays temporarily
+DECLARE_MESSAGE( m_Ammo, ItemPickup )
+
+DECLARE_COMMAND( m_Ammo, Slot1 )
+DECLARE_COMMAND( m_Ammo, Slot2 )
+DECLARE_COMMAND( m_Ammo, Slot3 )
+DECLARE_COMMAND( m_Ammo, Slot4 )
+DECLARE_COMMAND( m_Ammo, Slot5 )
+DECLARE_COMMAND( m_Ammo, Slot6 )
+DECLARE_COMMAND( m_Ammo, Slot7 )
+DECLARE_COMMAND( m_Ammo, Slot8 )
+DECLARE_COMMAND( m_Ammo, Slot9 )
+DECLARE_COMMAND( m_Ammo, Slot10 )
+DECLARE_COMMAND( m_Ammo, Close )
+DECLARE_COMMAND( m_Ammo, NextWeapon )
+DECLARE_COMMAND( m_Ammo, PrevWeapon )
+
+// width of ammo fonts
+#define AMMO_SMALL_WIDTH 10
+#define AMMO_LARGE_WIDTH 20
+
+#define HISTORY_DRAW_TIME	"5"
+
+int CHudAmmo::Init( void )
+{
+	gHUD.AddHudElem( this );
+
+	HOOK_MESSAGE( CurWeapon );
+	HOOK_MESSAGE( WeaponList );
+	HOOK_MESSAGE( AmmoPickup );
+	HOOK_MESSAGE( WeapPickup );
+	HOOK_MESSAGE( ItemPickup );
+	HOOK_MESSAGE( HideWeapon );
+	HOOK_MESSAGE( AmmoX );
+
+	HOOK_COMMAND( "slot1", Slot1 );
+	HOOK_COMMAND( "slot2", Slot2 );
+	HOOK_COMMAND( "slot3", Slot3 );
+	HOOK_COMMAND( "slot4", Slot4 );
+	HOOK_COMMAND( "slot5", Slot5 );
+	HOOK_COMMAND( "slot6", Slot6 );
+	HOOK_COMMAND( "slot7", Slot7 );
+	HOOK_COMMAND( "slot8", Slot8 );
+	HOOK_COMMAND( "slot9", Slot9 );
+	HOOK_COMMAND( "slot10", Slot10 );
+	HOOK_COMMAND( "cancelselect", Close );
+	HOOK_COMMAND( "invnext", NextWeapon );
+	HOOK_COMMAND( "invprev", PrevWeapon );
+
+	Reset();
+
+	CVAR_CREATE( "hud_drawhistory_time", HISTORY_DRAW_TIME, 0 );
+	CVAR_CREATE( "hud_fastswitch", "0", FCVAR_ARCHIVE );		// controls whether or not weapons can be selected in one keypress
+
+	m_iFlags |= HUD_ACTIVE; //!!!
+
+	gWR.Init();
+	gHR.Init();
+
+	return 1;
+}
+
+void CHudAmmo::Reset( void )
+{
+	m_fFade = 0;
+	m_iFlags |= HUD_ACTIVE; //!!!
+
+	gpActiveSel = NULL;
+	gHUD.m_iHideHUDDisplay = 0;
+
+	gWR.Reset();
+	gHR.Reset();
+
+	//VidInit();
+	wrect_t nullrc = {0,};
+	m_pWeapon = NULL; // reset last weapon
+}
+
+int CHudAmmo::VidInit( void )
+{
+	// Load sprites for buckets (top row of weapon menu)
+	m_HUD_bucket0 = gHUD.GetSpriteIndex( "bucket1" );
+	m_HUD_selection = gHUD.GetSpriteIndex( "selection" );
+
+	ghsprBuckets = gHUD.GetSprite( m_HUD_bucket0 );
+	giBucketWidth = gHUD.GetSpriteRect( m_HUD_bucket0 ).right - gHUD.GetSpriteRect( m_HUD_bucket0 ).left;
+	giBucketHeight = gHUD.GetSpriteRect( m_HUD_bucket0 ).bottom - gHUD.GetSpriteRect( m_HUD_bucket0 ).top;
+
+	gHR.iHistoryGap = gHUD.GetSpriteRect( m_HUD_bucket0 ).bottom - gHUD.GetSpriteRect( m_HUD_bucket0 ).top;
+
+	// If we've already loaded weapons, let's get new sprites
+	gWR.LoadAllWeaponSprites();
+
+	const int res = GetSpriteRes( ScreenWidth, ScreenHeight );
+	int factor;
+	if( res >= 2560 )
+		factor = 4;
+	else if( res >= 1280 )
+		factor = 3;
+	else if( res >= 640 )
+		factor = 2;
+	else
+		factor = 1;
+
+	giABWidth = 10 * factor;
+	giABHeight = 2 * factor;
+
+	return 1;
+}
+
+//
+// Think:
+//  Used for selection of weapon menu item.
+//
+void CHudAmmo::Think( void )
+{
+	if( gHUD.m_fPlayerDead )
+		return;
+
+	if( gHUD.m_iWeaponBits != gWR.iOldWeaponBits )
+	{
+		gWR.iOldWeaponBits = gHUD.m_iWeaponBits;
+
+		for( int i = MAX_WEAPONS-1; i > 0; i-- )
+		{
+			WEAPON *p = gWR.GetWeapon( i );
+
+			if( p && p->iId )
+			{
+				if( gHUD.m_iWeaponBits & ( 1 << p->iId ) )
+					gWR.PickupWeapon( p );
+				else
+					gWR.DropWeapon( p );
+			}
+		}
+	}
+
+	if( !gpActiveSel )
+		return;
+
+	// has the player selected one?
+	if( gHUD.m_iKeyBits & IN_ATTACK )
+	{
+		if( gpActiveSel != (WEAPON *) 1 )
+		{
+			ServerCmd( gpActiveSel->szName );
+			g_weaponselect = gpActiveSel->iId;
+		}
+
+		gpLastSel = gpActiveSel;
+		gHUD.m_iKeyBits &= ~IN_ATTACK;
+
+		PlaySound( "common/wpn_select.wav", 1 );
+
+		// Start fade-out animation for the weapon menu instead of hiding instantly
+		if( !g_bWeaponMenuClosing )
+		{
+			g_bWeaponMenuClosing = true;
+			g_flWeaponMenuCloseStart = gHUD.m_flTime;
+		}
+	}
+
+}
+
+//
+// Helper function to return a Ammo pointer from id
+//
+HSPRITE* WeaponsResource::GetAmmoPicFromWeapon( int iAmmoId, wrect_t& rect )
+{
+	for( int i = 0; i < MAX_WEAPONS; i++ )
+	{
+		if( rgWeapons[i].iAmmoType == iAmmoId )
+		{
+			rect = rgWeapons[i].rcAmmo;
+			return &rgWeapons[i].hAmmo;
+		}
+		else if( rgWeapons[i].iAmmo2Type == iAmmoId )
+		{
+			rect = rgWeapons[i].rcAmmo2;
+			return &rgWeapons[i].hAmmo2;
+		}
+	}
+
+	return NULL;
+}
+
+// Menu Selection Code
+void WeaponsResource::SelectSlot( int iSlot, int fAdvance, int iDirection )
+{
+	g_iLastRequestedSlot = iSlot;
+	g_bWeaponMenuClosing = false;
+	g_flWeaponMenuCloseStart = 0.0f;
+
+	if( gHUD.m_Menu.m_fMenuDisplayed && ( fAdvance  == FALSE ) && ( iDirection == 1 ) )	
+	{
+		// menu is overriding slot use commands
+		gHUD.m_Menu.SelectMenuItem( iSlot + 1 );  // slots are one off the key numbers
+		return;
+	}
+
+	if( iSlot > MAX_WEAPON_SLOTS )
+		return;
+
+	if( gHUD.m_fPlayerDead || gHUD.m_iHideHUDDisplay & ( HIDEHUD_WEAPONS | HIDEHUD_ALL ) )
+		return;
+
+	if ( !( gHUD.m_iWeaponBits & ( 1 << ( WEAPON_SUIT ) ) ) )
+		return;
+
+	if( ! ( gHUD.m_iWeaponBits & ~( 1 << ( WEAPON_SUIT ) ) ) )
+		return;
+
+	WEAPON *p = NULL;
+	bool fastSwitch = CVAR_GET_FLOAT( "hud_fastswitch" ) != 0;
+
+	if ( ( gpActiveSel == NULL ) || ( gpActiveSel == (WEAPON *) 1 ) || ( iSlot != gpActiveSel->iSlot ) )
+	{
+		PlaySound( "common/wpn_hudon.wav", 1 );
+		p = GetFirstPos( iSlot );
+
+		if ( p && fastSwitch ) // check for fast weapon switch mode
+		{
+			// if fast weapon switch is on, then weapons can be selected in a single keypress
+			// but only if there is only one item in the bucket
+			WEAPON *p2 = GetNextActivePos( p->iSlot, p->iSlotPos );
+			if ( !p2 )
+			{
+				// only one active item in bucket, so change directly to weapon
+				ServerCmd( p->szName );
+				g_weaponselect = p->iId;
+				return;
+			}
+		}
+	}
+	else
+	{
+		PlaySound( "common/wpn_moveselect.wav", 1 );
+		if ( gpActiveSel )
+			p = GetNextActivePos( gpActiveSel->iSlot, gpActiveSel->iSlotPos );
+		if ( !p )
+			p = GetFirstPos( iSlot );
+	}
+
+	
+	if ( !p )  // no selection found
+	{
+		// just display the weapon list, unless fastswitch is on just ignore it
+		if ( !fastSwitch )
+			gpActiveSel = (WEAPON *)1;
+		else
+			gpActiveSel = NULL;
+	}
+	else 
+		gpActiveSel = p;
+}
+
+//------------------------------------------------------------------------
+// Message Handlers
+//------------------------------------------------------------------------
+
+//
+// AmmoX  -- Update the count of a known type of ammo
+// 
+int CHudAmmo::MsgFunc_AmmoX( const char *pszName, int iSize, void *pbuf )
+{
+	BEGIN_READ( pbuf, iSize );
+
+	int iIndex = READ_BYTE();
+	int iCount = READ_BYTE();
+
+	gWR.SetAmmo( iIndex, abs( iCount ) );
+
+	return 1;
+}
+
+int CHudAmmo::MsgFunc_AmmoPickup( const char *pszName, int iSize, void *pbuf )
+{
+	BEGIN_READ( pbuf, iSize );
+	int iIndex = READ_BYTE();
+	int iCount = READ_BYTE();
+
+	// Add ammo to the history
+	gHR.AddToHistory( HISTSLOT_AMMO, iIndex, abs( iCount ) );
+
+	return 1;
+}
+
+int CHudAmmo::MsgFunc_WeapPickup( const char *pszName, int iSize, void *pbuf )
+{
+	BEGIN_READ( pbuf, iSize );
+	int iIndex = READ_BYTE();
+
+	// Add the weapon to the pickup history so its name is shown immediately
+	// when picked up. Ammo pickups will later merge into this row and append
+	// the "( + count )" suffix.
+	gHR.AddToHistory( HISTSLOT_WEAP, iIndex );
+
+	return 1;
+}
+
+int CHudAmmo::MsgFunc_ItemPickup( const char *pszName, int iSize, void *pbuf )
+{
+	BEGIN_READ( pbuf, iSize );
+	const char *szName = READ_STRING();
+
+	// Add the weapon to the history
+	gHR.AddToHistory( HISTSLOT_ITEM, szName );
+
+	return 1;
+}
+
+int CHudAmmo::MsgFunc_HideWeapon( const char *pszName, int iSize, void *pbuf )
+{
+	BEGIN_READ( pbuf, iSize );
+	
+	gHUD.m_iHideHUDDisplay = READ_BYTE();
+
+	if( gEngfuncs.IsSpectateOnly() )
+		return 1;
+
+	if( gHUD.m_iHideHUDDisplay & ( HIDEHUD_WEAPONS | HIDEHUD_ALL ) )
+	{
+		wrect_t nullrc = {0,};
+		gpActiveSel = NULL;
+	}
+
+	return 1;
+}
+
+// 
+//  CurWeapon: Update hud state with the current weapon and clip count. Ammo
+//  counts are updated with AmmoX. Server assures that the Weapon ammo type 
+//  numbers match a real ammo type.
+//
+int CHudAmmo::MsgFunc_CurWeapon( const char *pszName, int iSize, void *pbuf )
+{
+	wrect_t nullrc = {0,};
+	int fOnTarget = FALSE;
+
+	BEGIN_READ( pbuf, iSize );
+
+	int iState = READ_BYTE();
+	int iId = READ_CHAR();
+	int iClip = READ_CHAR();
+
+	// detect if we're also on target
+	if( iState > 1 )
+	{
+		fOnTarget = TRUE;
+	}
+
+	if( iId < 1 )
+	{
+		// Clear out the weapon so we don't keep drawing the last active weapon's ammo. - Solokiller
+		m_pWeapon = 0;
+		return 0;
+	}
+
+	if( g_iUser1 != OBS_IN_EYE )
+	{
+		// Is player dead???
+		if( ( iId == -1 ) && ( iClip == -1 ) )
+		{
+			gHUD.m_fPlayerDead = TRUE;
+			gpActiveSel = NULL;
+			return 1;
+		}
+		gHUD.m_fPlayerDead = FALSE;
+	}
+
+	WEAPON *pWeapon = gWR.GetWeapon( iId );
+
+	if( !pWeapon )
+		return 0;
+
+	if( iClip < -1 )
+		pWeapon->iClip = abs( iClip );
+	else
+		pWeapon->iClip = iClip;
+
+	if( iState == 0 )	// we're not the current weapon, so update no more
+		return 1;
+
+	m_pWeapon = pWeapon;
+
+	if( !( gHUD.m_iHideHUDDisplay & ( HIDEHUD_WEAPONS | HIDEHUD_ALL ) ) )
+	{
+		if( gHUD.m_iFOV >= 90 )
+		{
+			// normal crosshairs
+		}
+		else
+		{
+			// zoomed crosshairs
+		}
+	}
+
+	m_fFade = 200.0f; //!!!
+	m_iFlags |= HUD_ACTIVE;
+	
+	return 1;
+}
+
+//
+// WeaponList -- Tells the hud about a new weapon type.
+//
+int CHudAmmo::MsgFunc_WeaponList( const char *pszName, int iSize, void *pbuf )
+{
+	BEGIN_READ( pbuf, iSize );
+	
+	WEAPON Weapon;
+
+	strlcpy( Weapon.szName, READ_STRING(), sizeof( Weapon.szName ));
+
+	Weapon.iAmmoType = (int)READ_CHAR();	
+	
+	Weapon.iMax1 = READ_BYTE();
+	if( Weapon.iMax1 == 255 )
+		Weapon.iMax1 = -1;
+
+	Weapon.iAmmo2Type = READ_CHAR();
+	Weapon.iMax2 = READ_BYTE();
+	if( Weapon.iMax2 == 255 )
+		Weapon.iMax2 = -1;
+
+	Weapon.iSlot = READ_CHAR();
+	Weapon.iSlotPos = READ_CHAR();
+	Weapon.iId = READ_CHAR();
+	Weapon.iFlags = READ_BYTE();
+	Weapon.iClip = 0;
+
+	if( Weapon.iId < 0 || Weapon.iId >= MAX_WEAPONS )
+		return 0;
+	if( Weapon.iSlot < 0 || Weapon.iSlot >= MAX_WEAPON_SLOTS + 1 )
+		return 0;
+	if( Weapon.iSlotPos < 0 || Weapon.iSlotPos >= MAX_WEAPON_POSITIONS + 1 )
+		return 0;
+	if( Weapon.iAmmoType < -1 || Weapon.iAmmoType >= MAX_AMMO_TYPES )
+		return 0;
+	if( Weapon.iAmmo2Type < -1 || Weapon.iAmmo2Type >= MAX_AMMO_TYPES )
+		return 0;
+	if( Weapon.iAmmoType >= 0 && Weapon.iMax1 == 0 )
+		return 0;
+	if( Weapon.iAmmo2Type >= 0 && Weapon.iMax2 == 0 )
+		return 0;
+
+	gWR.AddWeapon( &Weapon );
+
+	return 1;
+}
+
+//------------------------------------------------------------------------
+// Command Handlers
+//------------------------------------------------------------------------
+// Slot button pressed
+void CHudAmmo::SlotInput( int iSlot )
+{
+	gWR.SelectSlot(iSlot, FALSE, 1);
+}
+
+void CHudAmmo::UserCmd_Slot1( void )
+{
+	SlotInput( 0 );
+}
+
+void CHudAmmo::UserCmd_Slot2( void )
+{
+	SlotInput( 1 );
+}
+
+void CHudAmmo::UserCmd_Slot3( void )
+{
+	SlotInput( 2 );
+}
+
+void CHudAmmo::UserCmd_Slot4( void )
+{
+	SlotInput( 3 );
+}
+
+void CHudAmmo::UserCmd_Slot5( void )
+{
+	SlotInput( 4 );
+}
+
+void CHudAmmo::UserCmd_Slot6( void )
+{
+	SlotInput( 5 );
+}
+
+void CHudAmmo::UserCmd_Slot7( void )
+{
+	SlotInput( 6 );
+}
+
+void CHudAmmo::UserCmd_Slot8( void )
+{
+	SlotInput( 7 );
+}
+
+void CHudAmmo::UserCmd_Slot9( void )
+{
+	SlotInput( 8 );
+}
+
+void CHudAmmo::UserCmd_Slot10( void )
+{
+	SlotInput( 9 );
+}
+
+void CHudAmmo::UserCmd_Close( void )
+{
+	if( gpActiveSel )
+	{
+		gpLastSel = gpActiveSel;
+		gpActiveSel = NULL;
+		PlaySound( "common/wpn_hudoff.wav", 1 );
+	}
+	else
+		ClientCmd( "escape" );
+}
+
+
+// Selects the next item in the weapon menu
+void CHudAmmo::UserCmd_NextWeapon( void )
+{
+	if( gHUD.m_fPlayerDead || ( gHUD.m_iHideHUDDisplay & ( HIDEHUD_WEAPONS | HIDEHUD_ALL ) ) )
+		return;
+
+	if( !gpActiveSel || gpActiveSel == (WEAPON*)1 )
+		gpActiveSel = m_pWeapon;
+
+	int pos = 0;
+	int slot = 0;
+	if ( gpActiveSel )
+	{
+		pos = gpActiveSel->iSlotPos + 1;
+		slot = gpActiveSel->iSlot;
+	}
+
+	for( int loop = 0; loop <= 1; loop++ )
+	{
+		for( ; slot < MAX_WEAPON_SLOTS; slot++ )
+		{
+			for( ; pos < MAX_WEAPON_POSITIONS; pos++ )
+			{
+				WEAPON *wsp = gWR.GetWeaponSlot( slot, pos );
+
+				if( wsp && gWR.HasAmmo( wsp ) )
+				{
+					gpActiveSel = wsp;
+					return;
+				}
+			}
+
+			pos = 0;
+		}
+
+		slot = 0;  // start looking from the first slot again
+	}
+
+	gpActiveSel = NULL;
+}
+
+// Selects the previous item in the menu
+void CHudAmmo::UserCmd_PrevWeapon( void )
+{
+	if( gHUD.m_fPlayerDead || ( gHUD.m_iHideHUDDisplay & ( HIDEHUD_WEAPONS | HIDEHUD_ALL ) ) )
+		return;
+
+	if( !gpActiveSel || gpActiveSel == (WEAPON*) 1 )
+		gpActiveSel = m_pWeapon;
+
+	int pos = MAX_WEAPON_POSITIONS - 1;
+	int slot = MAX_WEAPON_SLOTS - 1;
+	if( gpActiveSel )
+	{
+		pos = gpActiveSel->iSlotPos - 1;
+		slot = gpActiveSel->iSlot;
+	}
+	
+	for( int loop = 0; loop <= 1; loop++ )
+	{
+		for( ; slot >= 0; slot-- )
+		{
+			for( ; pos >= 0; pos-- )
+			{
+				WEAPON *wsp = gWR.GetWeaponSlot( slot, pos );
+
+				if( wsp && gWR.HasAmmo( wsp ) )
+				{
+					gpActiveSel = wsp;
+					return;
+				}
+			}
+
+			pos = MAX_WEAPON_POSITIONS - 1;
+		}
+		
+		slot = MAX_WEAPON_SLOTS - 1;
+	}
+
+	gpActiveSel = NULL;
+}
+
+//-------------------------------------------------------------------------
+// Drawing code
+//-------------------------------------------------------------------------
+int CHudAmmo::Draw( float flTime )
+{
+	int a, x, y, r, g, b;
+	int AmmoWidth;
+
+	if( !( gHUD.m_iWeaponBits & ( 1 << ( WEAPON_SUIT ) ) ) )
+		return 1;
+
+	if( ( gHUD.m_iHideHUDDisplay & ( HIDEHUD_WEAPONS | HIDEHUD_ALL ) ) )
+		return 1;
+
+	// Draw Weapon Menu
+	DrawWList( flTime );
+
+	// Draw ammo pickup history
+	gHR.DrawAmmoHistory( flTime );
+
+	if( !( m_iFlags & HUD_ACTIVE ) )
+		return 0;
+
+	if( !m_pWeapon )
+		return 0;
+
+	WEAPON *pw = m_pWeapon; // shorthand
+
+	// SPR_Draw Ammo
+	if( ( pw->iAmmoType < 0 ) && ( pw->iAmmo2Type < 0 ) )
+		return 0;
+
+	int iFlags = DHN_DRAWZERO; // draw 0 values
+
+	AmmoWidth = gHUD.GetSpriteRect( gHUD.m_HUD_number_0 ).right - gHUD.GetSpriteRect( gHUD.m_HUD_number_0 ).left;
+
+	a = (int)Q_max( MIN_ALPHA, m_fFade );
+
+	if( m_fFade > 0 )
+		m_fFade -= ( (float)gHUD.m_flTimeDelta * 20.0f );
+
+	// Always render ammo HUD text in white.
+	r = g = b = 255;
+	ScaleColors( r, g, b, a );
+
+	// Does this weapon have a clip?
+	y = ScreenHeight - gHUD.m_iFontHeight - gHUD.m_iFontHeight / 2;
+	y += gHUD.m_iHudNumbersYOffset; // a1ba: fix HL25 HUD vertical inconsistensy
+
+	// Does weapon have any ammo at all?
+	if( m_pWeapon->iAmmoType > 0 )
+	{
+		int iIconWidth = m_pWeapon->rcAmmo.right - m_pWeapon->rcAmmo.left;
+
+		if( pw->iClip >= 0 )
+		{
+			// room for the number and the '|' and the current ammo
+			x = ScreenWidth - ( 8 * AmmoWidth ) - iIconWidth;
+			x = gHUD.DrawHudNumber( x, y, iFlags | DHN_3DIGITS, pw->iClip, r, g, b );
+
+			/*wrect_t rc;
+			rc.top = 0;
+			rc.left = 0;
+			rc.right = AmmoWidth;
+			rc.bottom = 100;*/
+
+			int iBarWidth =  AmmoWidth / 10;
+
+			x += AmmoWidth / 2;
+
+			// draw the | bar in white between clip and reserve ammo
+			int barR = 255, barG = 255, barB = 255;
+			FillRGBA( x, y, iBarWidth, gHUD.m_iFontHeight, barR, barG, barB, a );
+
+			x += iBarWidth + AmmoWidth / 2;
+
+			// GL Seems to need this
+			ScaleColors( r, g, b, a );
+			x = gHUD.DrawHudNumber( x, y, iFlags | DHN_3DIGITS, gWR.CountAmmo( pw->iAmmoType ), r, g, b );
+		}
+		else
+		{
+			// SPR_Draw a bullets only line
+			x = ScreenWidth - 4 * AmmoWidth - iIconWidth;
+			x = gHUD.DrawHudNumber( x, y, iFlags | DHN_3DIGITS, gWR.CountAmmo( pw->iAmmoType ), r, g, b );
+		}
+	}
+
+	// Does weapon have seconday ammo?
+	if( pw->iAmmo2Type > 0 )
+	{
+		// Do we have secondary ammo?
+		if( ( pw->iAmmo2Type != 0 ) && ( gWR.CountAmmo( pw->iAmmo2Type ) > 0 ) )
+		{
+			y -= gHUD.m_iFontHeight + gHUD.m_iFontHeight / 4;
+			x = ScreenWidth - 4 * AmmoWidth;
+			x = gHUD.DrawHudNumber( x, y, iFlags | DHN_3DIGITS, gWR.CountAmmo( pw->iAmmo2Type ), r, g, b );
+		}
+	}
+	return 1;
+}
+
+//
+// Draws the ammo bar on the hud
+//
+int DrawBar( int x, int y, int width, int height, float f )
+{
+	int r, g, b;
+
+	if( f < 0 )
+		f = 0;
+	if( f > 1 )
+		f = 1;
+
+	if( f )
+	{
+		int w = f * width;
+
+		// Always show at least one pixel if we have ammo.
+		if( w <= 0 )
+			w = 1;
+		UnpackRGB( r, g, b, RGB_GREENISH );
+		FillRGBA( x, y, w, height, r, g, b, 255 );
+		x += w;
+		width -= w;
+	}
+
+	UnpackRGB( r, g, b, RGB_YELLOWISH );
+
+	FillRGBA( x, y, width, height, r, g, b, 128 );
+
+	return ( x + width );
+}
+
+void DrawAmmoBar( WEAPON *p, int x, int y, int width, int height )
+{
+	if( !p )
+		return;
+
+	if( p->iAmmoType != -1 )
+	{
+		if( !gWR.CountAmmo( p->iAmmoType ) )
+			return;
+
+		float f = (float)gWR.CountAmmo( p->iAmmoType ) / (float)p->iMax1;
+		
+		x = DrawBar( x, y, width, height, f );
+
+		// Do we have secondary ammo too?
+		if( p->iAmmo2Type != -1 )
+		{
+			f = (float)gWR.CountAmmo( p->iAmmo2Type ) / (float)p->iMax2;
+
+			x += 5; //!!!
+
+			DrawBar( x, y, width, height, f );
+		}
+	}
+}
+
+//
+// Draw Weapon Menu
+//
+int CHudAmmo::DrawWList( float flTime )
+{
+	int r, g, b;
+	int x, y;
+
+	if( !gpActiveSel )
+		return 0;
+
+	// Aktif slotu belirle
+	int activeSlot = -1;
+	if( gpActiveSel == (WEAPON*)1 )
+		activeSlot = g_iLastRequestedSlot;
+	else
+		activeSlot = gpActiveSel->iSlot;
+
+	if( activeSlot < 0 || activeSlot >= MAX_WEAPON_SLOTS )
+		activeSlot = 0;
+
+	const int marginX = XRES( 12 );
+	const int marginY = YRES( 24 );
+	const int lineSpacing = YRES( 4 );
+	const int lineHeight = gHUD.m_iFontHeight + lineSpacing;
+
+	// Slot değişiminde smooth animasyon için hem yeni hem eski slotu takip et
+	static int s_iAnimSlot = -1;
+	static int s_iPrevSlot = -1;
+	static float s_flAnimStartTime = 0.0f;
+
+	if( s_iAnimSlot != activeSlot )
+	{
+		s_iPrevSlot = s_iAnimSlot;
+		s_iAnimSlot = activeSlot;
+		s_flAnimStartTime = flTime;
+	}
+
+	float slideDuration = 0.20f; // seconds
+	float slideT = 1.0f;
+	if( s_flAnimStartTime > 0.0f )
+	{
+		float life = flTime - s_flAnimStartTime;
+		if( life < slideDuration )
+		{
+			slideT = life / slideDuration;
+			if( slideT < 0.0f ) slideT = 0.0f;
+		}
+	}
+	slideT = Q_min( slideT, 1.0f );
+	// smoothstep easing
+	slideT = slideT * slideT * ( 3.0f - 2.0f * slideT );
+
+	// Menü kapanırken global fade-out
+	float fadeFactor = 1.0f;
+	float closeDuration = 0.25f; // seconds
+	if( g_bWeaponMenuClosing )
+	{
+		float closeT = ( flTime - g_flWeaponMenuCloseStart ) / closeDuration;
+		if( closeT >= 1.0f )
+		{
+			// Fade-out bitti, menüyü tamamen kapat
+			g_bWeaponMenuClosing = false;
+			gpActiveSel = NULL;
+			return 0;
+		}
+		if( closeT < 0.0f ) closeT = 0.0f;
+		if( closeT > 1.0f ) closeT = 1.0f;
+		fadeFactor = 1.0f - closeT;
+	}
+
+	// Soldaki slot listesi
+	for( int slot = 0; slot < MAX_WEAPON_SLOTS; ++slot )
+	{
+		x = marginX;
+		y = marginY + slot * lineHeight;
+
+		// Slot metni "[n] SLOT"
+		char buf[64];
+		_snprintf( buf, sizeof( buf ), "[%d] SLOT", slot + 1 );
+		int titleWidth = ConsoleStringLen( buf );
+		int boxX = x - XRES( 6 );
+		int boxW = titleWidth + XRES( 12 );
+		int boxH = lineHeight;
+
+		bool isSelectedSlot = ( slot == activeSlot );
+		int bgR, bgG, bgB, bgA;
+
+		if( isSelectedSlot )
+		{
+			// Seçili slot: şeffaf siyah
+			bgR = bgG = bgB = 0;
+			bgA = (int)( 160.0f * fadeFactor );
+		}
+		else
+		{
+			// Diğer slotlar: açık gri şeffaf
+			bgR = bgG = bgB = 200;
+			bgA = (int)( 90.0f * fadeFactor );
+		}
+
+		if( bgA > 0 )
+		{
+			gEngfuncs.pfnFillRGBABlend( boxX, y - YRES( 2 ), boxW, boxH, bgR, bgG, bgB, bgA );
+		}
+
+		int headerR = 255, headerG = 255, headerB = 255;
+		if( !isSelectedSlot )
+		{
+			// Seçili olmayanlar hafif soluk olsun
+			ScaleColors( headerR, headerG, headerB, (int)( 220.0f * fadeFactor ) );
+		}
+		else
+		{
+			ScaleColors( headerR, headerG, headerB, (int)( 255.0f * fadeFactor ) );
+		}
+
+		DrawUtfString( x, y, ScreenWidth, buf, headerR, headerG, headerB );
+	}
+
+	// Aktif slotun silahlarını, o slot satırının sağında tek satır string olarak göster
+	// Önce, aktif slotta silah var mı kontrol et
+	bool hasAnyWeaponInActiveSlot = false;
+	for( int posCheck = 0; posCheck < MAX_WEAPON_POSITIONS; ++posCheck )
+	{
+		WEAPON* pCheck = gWR.GetWeaponSlot( activeSlot, posCheck );
+		if( pCheck && pCheck->iId )
+		{
+			hasAnyWeaponInActiveSlot = true;
+			break;
+		}
+	}
+
+	if( !hasAnyWeaponInActiveSlot )
+		return 1; // sadece slot isimleri gösterilsin
+
+	// Slot değişimindeki slideT ile silah isimleri fade-in olsun
+	float weaponAppear = slideT;
+
+	// Aktif slot satırının Y konumu ve silah isimleri için X'i, slot başlığının hemen sağına hizala
+	int activeSlotY = marginY + activeSlot * lineHeight;
+	char activeBuf[64];
+	_snprintf( activeBuf, sizeof( activeBuf ), "[%d] SLOT", activeSlot + 1 );
+	int activeTitleWidth = ConsoleStringLen( activeBuf );
+	int weaponsBaseX = marginX + activeTitleWidth + XRES( 14 );
+
+	// Aktif slotun silahlarını, bu X kolonunda dikey liste olarak çiz
+	int weaponY = activeSlotY;
+	for( int pos = 0; pos < MAX_WEAPON_POSITIONS; ++pos )
+	{
+		WEAPON* p = gWR.GetWeaponSlot( activeSlot, pos );
+		if( !p || !p->iId )
+			continue;
+
+		// Kısa isim üret
+		char displayName[64];
+		const char* srcName = p->szName;
+		const char* prefix = "weapon_";
+		if( !strncmp( srcName, prefix, strlen( prefix ) ) )
+			strlcpy( displayName, srcName + strlen( prefix ), sizeof( displayName ) );
+		else
+			strlcpy( displayName, srcName, sizeof( displayName ) );
+
+		x = weaponsBaseX;
+		y = weaponY;
+
+		// Sadece aktif seçilmiş silah için siyah arka plan, diğerlerinde arka plan yok
+		if( gpActiveSel && gpActiveSel == p )
+		{
+			int textWidth = ConsoleStringLen( displayName );
+			int br = 0, bg = 0, bb = 0;
+			int bgAlpha = (int)( 180.0f * fadeFactor * weaponAppear );
+			if( bgAlpha > 0 )
+			{
+				gEngfuncs.pfnFillRGBABlend( x - XRES( 6 ), y - YRES( 2 ), textWidth + XRES( 12 ), lineHeight, br, bg, bb, bgAlpha );
+			}
+		}
+
+		// Yazı rengi
+		r = g = b = 255;
+		ScaleColors( r, g, b, (int)( 255.0f * fadeFactor * weaponAppear ) );
+		DrawUtfString( x, y, ScreenWidth, displayName, r, g, b );
+
+		weaponY += lineHeight;
+	}
+
+	return 1;
+}
